@@ -13,6 +13,10 @@ type Article = {
   excerpt: string;
   content: string;
   published: boolean;
+  featured_image: string | null;
+  meta_title: string | null;
+  meta_description: string | null;
+  views: number | null;
   created_at: string | null;
   updated_at: string | null;
 };
@@ -22,7 +26,15 @@ type ToastState = {
   text: string;
 } | null;
 
+type AuthorMeta = {
+  name: string;
+  role: string;
+  credentials: string;
+  verification: string;
+};
+
 const STORAGE_BUCKET = "images";
+const AUTHOR_META_PREFIX = "HRD_AUTHOR_META:";
 
 const sanitizeHtml = (html: string) =>
   html
@@ -31,6 +43,49 @@ const sanitizeHtml = (html: string) =>
     .replace(/\son\w+="[^"]*"/gi, "")
     .replace(/\son\w+='[^']*'/gi, "")
     .replace(/javascript:/gi, "");
+
+const parseAuthorMetaFromContent = (rawContent: string) => {
+  const match = rawContent.match(/<!--HRD_AUTHOR_META:([^>]*)-->/);
+  if (!match) {
+    return {
+      meta: { name: "", role: "", credentials: "", verification: "" } as AuthorMeta,
+      content: rawContent,
+    };
+  }
+
+  const encoded = match[1] || "";
+  let meta: AuthorMeta = { name: "", role: "", credentials: "", verification: "" };
+
+  try {
+    const parsed = JSON.parse(decodeURIComponent(encoded)) as Partial<AuthorMeta>;
+    meta = {
+      name: parsed.name?.trim() || "",
+      role: parsed.role?.trim() || "",
+      credentials: parsed.credentials?.trim() || "",
+      verification: parsed.verification?.trim() || "",
+    };
+  } catch {
+    meta = { name: "", role: "", credentials: "", verification: "" };
+  }
+
+  const cleanContent = rawContent.replace(match[0], "").trim();
+  return { meta, content: cleanContent };
+};
+
+const buildContentWithAuthorMeta = (bodyContent: string, meta: AuthorMeta) => {
+  const normalizedMeta: AuthorMeta = {
+    name: meta.name.trim(),
+    role: meta.role.trim(),
+    credentials: meta.credentials.trim(),
+    verification: meta.verification.trim(),
+  };
+
+  const hasAnyMeta = Object.values(normalizedMeta).some(Boolean);
+  if (!hasAnyMeta) return bodyContent.trim();
+
+  const encodedMeta = encodeURIComponent(JSON.stringify(normalizedMeta));
+  return `<!--${AUTHOR_META_PREFIX}${encodedMeta}-->\n${bodyContent.trim()}`;
+};
 
 const normalizeSlug = (value: string) =>
   value
@@ -43,11 +98,17 @@ const normalizeSlug = (value: string) =>
 
 const formatDate = (value: string | null) => {
   if (!value) return "N/A";
-  return new Date(value).toLocaleDateString(undefined, {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "N/A";
+
+  return new Intl.DateTimeFormat(undefined, {
     year: "numeric",
     month: "short",
     day: "2-digit",
-  });
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(date);
 };
 
 function PublishSwitch({
@@ -93,9 +154,18 @@ export default function AdminPage() {
   const [slug, setSlug] = useState("");
   const [excerpt, setExcerpt] = useState("");
   const [content, setContent] = useState("");
+  const [featuredImage, setFeaturedImage] = useState("");
+  const [metaTitle, setMetaTitle] = useState("");
+  const [metaDescription, setMetaDescription] = useState("");
+  const [authorName, setAuthorName] = useState("");
+  const [authorRole, setAuthorRole] = useState("");
+  const [authorCredentials, setAuthorCredentials] = useState("");
+  const [authorVerification, setAuthorVerification] = useState("");
   const [published, setPublished] = useState(false);
+  const [editorMode, setEditorMode] = useState<"normal" | "html">("normal");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isSlugManuallyEdited, setIsSlugManuallyEdited] = useState(false);
+  const [isUploadingFeaturedImage, setIsUploadingFeaturedImage] = useState(false);
 
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "draft" | "published">("all");
@@ -124,6 +194,31 @@ export default function AdminPage() {
   }, [content]);
 
   const excerptCharacterCount = useMemo(() => excerpt.length, [excerpt]);
+  const metaDescriptionCharacterCount = useMemo(
+    () => metaDescription.length,
+    [metaDescription]
+  );
+
+  const dashboardStats = useMemo(() => {
+    const totalArticles = articles.length;
+    const publishedArticles = articles.filter((article) => article.published).length;
+    const draftArticles = totalArticles - publishedArticles;
+    const totalViews = articles.reduce((sum, article) => sum + Number(article.views ?? 0), 0);
+    const mostViewedArticle =
+      articles.length > 0
+        ? articles.reduce((max, article) =>
+            Number(article.views ?? 0) > Number(max.views ?? 0) ? article : max
+          )
+        : null;
+
+    return {
+      totalArticles,
+      publishedArticles,
+      draftArticles,
+      totalViews,
+      mostViewedArticle,
+    };
+  }, [articles]);
 
   const filteredArticles = useMemo(() => {
     const normalizedSearch = searchTerm.toLowerCase().trim();
@@ -199,7 +294,15 @@ export default function AdminPage() {
     setSlug("");
     setExcerpt("");
     setContent("");
+    setFeaturedImage("");
+    setMetaTitle("");
+    setMetaDescription("");
+    setAuthorName("");
+    setAuthorRole("");
+    setAuthorCredentials("");
+    setAuthorVerification("");
     setPublished(false);
+    setEditorMode("normal");
     setEditingId(null);
     setIsSlugManuallyEdited(false);
   };
@@ -257,6 +360,24 @@ export default function AdminPage() {
     return publicUrl;
   };
 
+  const handleFeaturedImageSelect = async (
+    event: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    setIsUploadingFeaturedImage(true);
+    try {
+      const url = await handleImageUpload(file);
+      setFeaturedImage(url);
+    } catch {
+      showToast("error", "Featured image upload failed.");
+    } finally {
+      setIsUploadingFeaturedImage(false);
+    }
+  };
+
   const persistArticle = async (nextPublished: boolean) => {
     if (!user) {
       showToast("error", "Authentication required.");
@@ -294,17 +415,31 @@ export default function AdminPage() {
       return;
     }
 
-    const safeHtml = sanitizeHtml(content || "");
+    const contentWithAuthorMeta = buildContentWithAuthorMeta(content || "", {
+      name: authorName,
+      role: authorRole,
+      credentials: authorCredentials,
+      verification: authorVerification,
+    });
+    const safeHtml = sanitizeHtml(contentWithAuthorMeta);
 
-    const payload = {
+    const basePayload = {
       title: title.trim(),
       slug: normalized,
       excerpt: excerpt.trim(),
       content: safeHtml,
+      featured_image: featuredImage || null,
+      meta_title: (metaTitle.trim() || title.trim()) || null,
+      meta_description: (metaDescription.trim() || excerpt.trim()) || null,
       published: nextPublished,
     };
 
     if (editingId) {
+      const payload = {
+        ...basePayload,
+        updated_at: new Date().toISOString(),
+      };
+
       const { error } = await supabaseClient
         .from("articles")
         .update(payload)
@@ -318,6 +453,13 @@ export default function AdminPage() {
 
       showToast("success", "Article updated successfully.");
     } else {
+      const now = new Date().toISOString();
+      const payload = {
+        ...basePayload,
+        created_at: now,
+        updated_at: now,
+      };
+
       const { error } = await supabaseClient.from("articles").insert([payload]);
 
       if (error) {
@@ -386,11 +528,20 @@ export default function AdminPage() {
   };
 
   const startEdit = (article: Article) => {
+    const parsed = parseAuthorMetaFromContent(article.content ?? "");
+
     setEditingId(article.id);
     setTitle(article.title);
     setSlug(article.slug);
     setExcerpt(article.excerpt ?? "");
-    setContent(article.content ?? "");
+    setContent(parsed.content);
+    setFeaturedImage(article.featured_image ?? "");
+    setMetaTitle(article.meta_title ?? "");
+    setMetaDescription(article.meta_description ?? "");
+    setAuthorName(parsed.meta.name);
+    setAuthorRole(parsed.meta.role);
+    setAuthorCredentials(parsed.meta.credentials);
+    setAuthorVerification(parsed.meta.verification);
     setPublished(article.published);
     setIsSlugManuallyEdited(true);
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -406,7 +557,7 @@ export default function AdminPage() {
       return;
     }
 
-    router.replace("/login");
+    router.replace("/login?next=/admin");
     router.refresh();
   };
 
@@ -547,23 +698,240 @@ export default function AdminPage() {
                 />
               </div>
 
+              <div className="space-y-2 border border-black/20 p-3">
+                {featuredImage ? (
+                  <div className="space-y-2">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={featuredImage}
+                      alt="Featured preview"
+                      className="w-full max-w-xs h-auto border border-black/20"
+                    />
+                    <div className="flex items-center gap-2">
+                      <label className="border border-black px-3 py-1.5 text-xs cursor-pointer hover:bg-black hover:text-white transition-colors">
+                        Replace
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={handleFeaturedImageSelect}
+                          disabled={isSaving || isUploadingFeaturedImage}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setFeaturedImage("")}
+                        disabled={isSaving || isUploadingFeaturedImage}
+                        className="border border-black px-3 py-1.5 text-xs hover:bg-black hover:text-white transition-colors disabled:opacity-40"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <label className="inline-flex border border-black px-3 py-1.5 text-xs cursor-pointer hover:bg-black hover:text-white transition-colors">
+                    {isUploadingFeaturedImage ? "Uploading..." : "Upload"}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={handleFeaturedImageSelect}
+                      disabled={isSaving || isUploadingFeaturedImage}
+                    />
+                  </label>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-sm font-medium">Meta Title</label>
+                <input
+                  type="text"
+                  value={metaTitle}
+                  onChange={(e) => setMetaTitle(e.target.value)}
+                  placeholder="SEO title (falls back to article title)"
+                  className="w-full border border-black/30 px-3 py-2 outline-none focus:border-black"
+                  disabled={isSaving}
+                />
+              </div>
+
+              <div className="space-y-3 border border-black/20 p-3">
+                <p className="text-xs uppercase tracking-wide text-black/50">
+                  Author Authentication
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-sm font-medium">Author Name</label>
+                    <input
+                      type="text"
+                      value={authorName}
+                      onChange={(e) => setAuthorName(e.target.value)}
+                      placeholder="Full name"
+                      className="w-full border border-black/30 px-3 py-2 outline-none focus:border-black"
+                      disabled={isSaving}
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-sm font-medium">Role / Publication</label>
+                    <input
+                      type="text"
+                      value={authorRole}
+                      onChange={(e) => setAuthorRole(e.target.value)}
+                      placeholder="Editor, Research Analyst, etc."
+                      className="w-full border border-black/30 px-3 py-2 outline-none focus:border-black"
+                      disabled={isSaving}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-sm font-medium">Credential / Profile Link</label>
+                  <input
+                    type="url"
+                    value={authorCredentials}
+                    onChange={(e) => setAuthorCredentials(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full border border-black/30 px-3 py-2 outline-none focus:border-black"
+                    disabled={isSaving}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-sm font-medium">Verification Note</label>
+                  <textarea
+                    value={authorVerification}
+                    onChange={(e) => setAuthorVerification(e.target.value)}
+                    rows={2}
+                    placeholder="Sources reviewed, editor approval, fact-check notes..."
+                    className="w-full border border-black/30 px-3 py-2 outline-none focus:border-black resize-y"
+                    disabled={isSaving}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-sm font-medium">Meta Description</label>
+                  <span className="text-xs text-black/60">
+                    {metaDescriptionCharacterCount} chars
+                  </span>
+                </div>
+                <textarea
+                  value={metaDescription}
+                  onChange={(e) => setMetaDescription(e.target.value)}
+                  rows={3}
+                  placeholder="SEO description (falls back to excerpt)"
+                  className="w-full border border-black/30 px-3 py-2 outline-none focus:border-black resize-y"
+                  disabled={isSaving}
+                />
+              </div>
+
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <label className="text-sm font-medium">Content</label>
+                  <div className="flex items-center gap-2">
+                    <label className="text-sm font-medium">Content</label>
+                    <div className="inline-flex border border-black/20">
+                      <button
+                        type="button"
+                        onClick={() => setEditorMode("normal")}
+                        disabled={isSaving}
+                        className={`px-2.5 py-1 text-xs transition-colors ${
+                          editorMode === "normal"
+                            ? "bg-black text-white"
+                            : "text-black/70 hover:bg-black/5"
+                        }`}
+                      >
+                        Normal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditorMode("html")}
+                        disabled={isSaving}
+                        className={`px-2.5 py-1 text-xs transition-colors ${
+                          editorMode === "html"
+                            ? "bg-black text-white"
+                            : "text-black/70 hover:bg-black/5"
+                        }`}
+                      >
+                        HTML
+                      </button>
+                    </div>
+                  </div>
                   <span className="text-xs text-black/60">{contentWordCount} words</span>
                 </div>
 
-                <RichTextEditor
-                  value={content}
-                  onChange={setContent}
-                  onImageUpload={handleImageUpload}
-                  disabled={isSaving}
-                />
+                {editorMode === "normal" ? (
+                  <RichTextEditor
+                    value={content}
+                    onChange={setContent}
+                    onImageUpload={handleImageUpload}
+                    disabled={isSaving}
+                  />
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs uppercase tracking-wide text-black/50">
+                        HTML Input
+                      </label>
+                      <textarea
+                        value={content}
+                        onChange={(e) => setContent(e.target.value)}
+                        rows={14}
+                        placeholder="<h2>Heading</h2><p>Write your content...</p>"
+                        className="w-full border border-black/30 px-3 py-2 text-sm font-mono outline-none focus:border-black resize-y"
+                        disabled={isSaving}
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs uppercase tracking-wide text-black/50">
+                        Live Preview
+                      </label>
+                      <div className="min-h-[336px] border border-black/20 px-4 py-3 text-sm leading-7 text-black/90 [&_h1]:mt-6 [&_h1]:mb-3 [&_h1]:text-3xl [&_h1]:font-semibold [&_h2]:mt-6 [&_h2]:mb-3 [&_h2]:text-2xl [&_h2]:font-semibold [&_h3]:mt-5 [&_h3]:mb-2 [&_h3]:text-xl [&_h3]:font-semibold [&_p]:my-3 [&_ul]:my-3 [&_ul]:list-disc [&_ul]:pl-6 [&_ol]:my-3 [&_ol]:list-decimal [&_ol]:pl-6 [&_blockquote]:my-4 [&_blockquote]:border-l-2 [&_blockquote]:border-black/30 [&_blockquote]:bg-black/[0.02] [&_blockquote]:px-3 [&_blockquote]:py-2 [&_img]:my-4 [&_img]:h-auto [&_img]:max-w-full">
+                        <div
+                          dangerouslySetInnerHTML={{
+                            __html: sanitizeHtml(content || "<p></p>"),
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </section>
 
           <section className="border border-black/15 bg-white p-5 sm:p-6 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pb-4 border-b border-black/10">
+              <div className="border border-black/15 p-3">
+                <p className="text-xs text-black/60">Total Articles</p>
+                <p className="text-xl font-semibold">{dashboardStats.totalArticles}</p>
+              </div>
+              <div className="border border-black/15 p-3">
+                <p className="text-xs text-black/60">Published</p>
+                <p className="text-xl font-semibold">{dashboardStats.publishedArticles}</p>
+              </div>
+              <div className="border border-black/15 p-3">
+                <p className="text-xs text-black/60">Drafts</p>
+                <p className="text-xl font-semibold">{dashboardStats.draftArticles}</p>
+              </div>
+              <div className="border border-black/15 p-3">
+                <p className="text-xs text-black/60">Total Views</p>
+                <p className="text-xl font-semibold">{dashboardStats.totalViews}</p>
+              </div>
+              <div className="border border-black/15 p-3">
+                <p className="text-xs text-black/60">Most Viewed</p>
+                <p className="text-sm font-semibold truncate">
+                  {dashboardStats.mostViewedArticle?.title || "N/A"}
+                </p>
+                <p className="text-xs text-black/60">
+                  {dashboardStats.mostViewedArticle
+                    ? `${Number(dashboardStats.mostViewedArticle.views ?? 0)} views`
+                    : "0 views"}
+                </p>
+              </div>
+            </div>
+
             <div className="flex flex-col gap-3 pb-3 border-b border-black/10">
               <div className="flex items-center justify-between">
                 <h2 className="text-xl font-semibold">Articles</h2>
@@ -599,6 +967,7 @@ export default function AdminPage() {
                   <tr className="border-b border-black/20 text-xs uppercase tracking-wide text-black/70">
                     <th className="py-3 pr-3">Title</th>
                     <th className="py-3 pr-3">Status</th>
+                    <th className="py-3 pr-3">Views</th>
                     <th className="py-3 pr-3">Created</th>
                     <th className="py-3 pr-3">Updated</th>
                     <th className="py-3">Actions</th>
@@ -608,13 +977,13 @@ export default function AdminPage() {
                 <tbody>
                   {isFetching ? (
                     <tr>
-                      <td colSpan={5} className="py-8 text-sm text-black/60">
+                      <td colSpan={6} className="py-8 text-sm text-black/60">
                         Fetching articles...
                       </td>
                     </tr>
                   ) : filteredArticles.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-10">
+                      <td colSpan={6} className="py-10">
                         <div className="border border-dashed border-black/25 p-6 text-center text-sm text-black/60 flex flex-col items-center gap-3">
                           <div className="w-12 h-12 rounded-full border border-black/20 flex items-center justify-center text-lg">
                             🗂
@@ -650,6 +1019,9 @@ export default function AdminPage() {
                           >
                             {article.published ? "Published" : "Draft"}
                           </span>
+                        </td>
+                        <td className="py-3 pr-3 align-top text-black/70 text-xs">
+                          {Number(article.views ?? 0)}
                         </td>
                         <td className="py-3 pr-3 align-top text-black/70 text-xs">
                           {formatDate(article.created_at)}
