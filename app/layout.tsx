@@ -1,4 +1,5 @@
 import "./globals.css";
+import Link from "next/link";
 
 export const metadata = {
   title: "Hood Research Department",
@@ -19,15 +20,15 @@ export default function RootLayout({
               HOOD RESEARCH DEPARTMENT
             </div>
             <nav className="space-x-6">
-              <a href="/" className="hover:underline">
+              <Link href="/" className="hover:underline">
                 Home
-              </a>
-              <a href="/archive" className="hover:underline">
+              </Link>
+              <Link href="/archive" className="hover:underline">
                 Archive
-              </a>
-              <a href="/admin" className="hover:underline">
+              </Link>
+              <Link href="/admin" className="hover:underline">
                 Admin
-              </a>
+              </Link>
             </nav>
           </div>
         </header>

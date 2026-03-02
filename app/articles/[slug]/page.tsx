@@ -1,5 +1,13 @@
 import { supabase } from "../../../lib/supabase";
 
+const sanitizeHtml = (html: string) =>
+  html
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, "")
+    .replace(/\son\w+="[^"]*"/gi, "")
+    .replace(/\son\w+='[^']*'/gi, "")
+    .replace(/javascript:/gi, "");
+
 export default async function ArticlePage({
   params,
 }: {
@@ -7,8 +15,6 @@ export default async function ArticlePage({
 }) {
   const { slug: rawSlug } = await params;
   const normalizedSlug = rawSlug.toLowerCase().trim();
-
-  console.log("ArticlePage params.slug:", rawSlug);
 
   const { data: article } = await supabase
     .from("articles")
@@ -26,8 +32,6 @@ export default async function ArticlePage({
 
   const matchedArticle = article ?? fallbackArticle;
 
-  console.log("ArticlePage returned article:", matchedArticle);
-
   if (!matchedArticle) {
     return (
       <main className="max-w-[900px] mx-auto px-6 py-16">
@@ -44,9 +48,12 @@ export default async function ArticlePage({
 
       <p className="mb-6">{matchedArticle.excerpt}</p>
 
-      <div className="whitespace-pre-wrap">
-        {matchedArticle.content}
-      </div>
+      <div
+        className="prose prose-neutral max-w-none whitespace-normal [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:pl-6 [&_ol]:pl-6 [&_li]:my-1"
+        dangerouslySetInnerHTML={{
+          __html: sanitizeHtml(matchedArticle.content || ""),
+        }}
+      />
     </main>
   );
 }

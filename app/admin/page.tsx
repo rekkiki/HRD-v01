@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { User } from "@supabase/supabase-js";
 import { supabaseClient } from "../../lib/supabaseClient";
+import RichTextEditor from "./components/RichTextEditor";
 
 type Article = {
   id: string;
@@ -13,12 +14,23 @@ type Article = {
   content: string;
   published: boolean;
   created_at: string | null;
+  updated_at: string | null;
 };
 
-type AlertState = {
+type ToastState = {
   type: "success" | "error";
   text: string;
 } | null;
+
+const STORAGE_BUCKET = "images";
+
+const sanitizeHtml = (html: string) =>
+  html
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, "")
+    .replace(/\son\w+="[^"]*"/gi, "")
+    .replace(/\son\w+='[^']*'/gi, "")
+    .replace(/javascript:/gi, "");
 
 const normalizeSlug = (value: string) =>
   value
@@ -29,42 +41,124 @@ const normalizeSlug = (value: string) =>
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
 
-export default function Admin() {
+const formatDate = (value: string | null) => {
+  if (!value) return "N/A";
+  return new Date(value).toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+  });
+};
+
+function PublishSwitch({
+  checked,
+  disabled,
+  onToggle,
+}: {
+  checked: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label="Toggle publish"
+      onClick={onToggle}
+      disabled={disabled}
+      className={`relative w-8 h-4 rounded-full transition-colors ${
+        checked ? "bg-black" : "bg-black/20"
+      } disabled:opacity-50`}
+    >
+      <span
+        className={`absolute top-0.5 h-3 w-3 rounded-full bg-white transition-all ${
+          checked ? "left-4" : "left-0.5"
+        }`}
+      />
+    </button>
+  );
+}
+
+export default function AdminPage() {
   const router = useRouter();
 
   const [user, setUser] = useState<User | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
 
   const [articles, setArticles] = useState<Article[]>([]);
+  const [isFetching, setIsFetching] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
+  const [activeActionId, setActiveActionId] = useState<string | null>(null);
+
   const [title, setTitle] = useState("");
   const [slug, setSlug] = useState("");
   const [excerpt, setExcerpt] = useState("");
   const [content, setContent] = useState("");
   const [published, setPublished] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [alert, setAlert] = useState<AlertState>(null);
-  const [isFetching, setIsFetching] = useState(true);
-  const [isSaving, setIsSaving] = useState(false);
-  const [activeActionId, setActiveActionId] = useState<string | null>(null);
+  const [isSlugManuallyEdited, setIsSlugManuallyEdited] = useState(false);
 
-  const isReadOnly = useMemo(() => !user || isSaving, [user, isSaving]);
+  const [searchTerm, setSearchTerm] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "draft" | "published">("all");
 
-  const fetchArticles = async () => {
+  const [toast, setToast] = useState<ToastState>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Article | null>(null);
+
+  const showToast = (type: "success" | "error", text: string) => {
+    setToast({ type, text });
+  };
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 3000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  const contentWordCount = useMemo(() => {
+    const plainText = content
+      .replace(/<[^>]*>/g, " ")
+      .replace(/&nbsp;/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const words = plainText.match(/\S+/g);
+    return words ? words.length : 0;
+  }, [content]);
+
+  const excerptCharacterCount = useMemo(() => excerpt.length, [excerpt]);
+
+  const filteredArticles = useMemo(() => {
+    const normalizedSearch = searchTerm.toLowerCase().trim();
+
+    return articles.filter((article) => {
+      const matchesSearch =
+        !normalizedSearch ||
+        article.title.toLowerCase().includes(normalizedSearch) ||
+        article.slug.toLowerCase().includes(normalizedSearch) ||
+        (article.excerpt ?? "").toLowerCase().includes(normalizedSearch);
+
+      const matchesStatus =
+        statusFilter === "all" ||
+        (statusFilter === "published" ? article.published : !article.published);
+
+      return matchesSearch && matchesStatus;
+    });
+  }, [articles, searchTerm, statusFilter]);
+
+  const fetchArticles = useCallback(async () => {
     const { data, error } = await supabaseClient
       .from("articles")
       .select("*")
       .order("created_at", { ascending: false });
 
     if (error) {
-      setAlert({ type: "error", text: error.message });
+      showToast("error", error.message);
       return;
     }
 
     setArticles(data ?? []);
-  };
+  }, []);
 
   useEffect(() => {
-    const initAuth = async () => {
+    const initialize = async () => {
       const {
         data: { session },
       } = await supabaseClient.auth.getSession();
@@ -82,7 +176,7 @@ export default function Admin() {
       setIsFetching(false);
     };
 
-    initAuth();
+    initialize();
 
     const {
       data: { subscription },
@@ -98,163 +192,177 @@ export default function Admin() {
     return () => {
       subscription.unsubscribe();
     };
-  }, [router]);
+  }, [fetchArticles, router]);
 
-  const resetForm = () => {
+  const resetEditor = () => {
     setTitle("");
     setSlug("");
     setExcerpt("");
     setContent("");
     setPublished(false);
     setEditingId(null);
+    setIsSlugManuallyEdited(false);
   };
 
-  const handleCancelEdit = () => {
-    resetForm();
-    setAlert(null);
-  };
-
-  const findDuplicateSlug = async (normalizedSlug: string) => {
+  const findDuplicateSlug = async (normalized: string) => {
     const { data, error } = await supabaseClient
       .from("articles")
       .select("id")
-      .eq("slug", normalizedSlug)
+      .eq("slug", normalized)
       .maybeSingle();
 
     if (error) {
       return { duplicateId: null, error: error.message };
     }
 
-    if (!data) {
-      return { duplicateId: null, error: null };
-    }
-
-    if (editingId && data.id === editingId) {
+    if (!data || (editingId && data.id === editingId)) {
       return { duplicateId: null, error: null };
     }
 
     return { duplicateId: data.id, error: null };
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-
+  const handleImageUpload = async (file: File) => {
     if (!user) {
-      setAlert({ type: "error", text: "Authentication required." });
+      throw new Error("Authentication required for image upload.");
+    }
+
+    const ext = file.name.split(".").pop() || "png";
+    const path = `articles/${user.id}/${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2)}.${ext}`;
+
+    const { error } = await supabaseClient.storage
+      .from(STORAGE_BUCKET)
+      .upload(path, file, {
+        cacheControl: "3600",
+        upsert: false,
+        contentType: file.type,
+      });
+
+    if (error) {
+      showToast("error", error.message);
+      throw error;
+    }
+
+    const {
+      data: { publicUrl },
+    } = supabaseClient.storage.from(STORAGE_BUCKET).getPublicUrl(path);
+
+    if (!publicUrl) {
+      throw new Error("Could not resolve uploaded image URL.");
+    }
+
+    showToast("success", "Image uploaded.");
+    return publicUrl;
+  };
+
+  const persistArticle = async (nextPublished: boolean) => {
+    if (!user) {
+      showToast("error", "Authentication required.");
       router.replace("/login");
       return;
     }
 
-    setAlert(null);
     setIsSaving(true);
 
-    const normalizedSlug = normalizeSlug(slug);
+    const normalized = normalizeSlug(slug || title);
 
-    if (!normalizedSlug) {
-      setAlert({ type: "error", text: "Slug is required." });
+    if (!title.trim()) {
+      showToast("error", "Title is required.");
       setIsSaving(false);
       return;
     }
 
-    const { duplicateId, error: duplicateCheckError } =
-      await findDuplicateSlug(normalizedSlug);
+    if (!normalized) {
+      showToast("error", "Slug is required.");
+      setIsSaving(false);
+      return;
+    }
 
-    if (duplicateCheckError) {
-      setAlert({ type: "error", text: duplicateCheckError });
+    const { duplicateId, error: duplicateError } = await findDuplicateSlug(normalized);
+
+    if (duplicateError) {
+      showToast("error", duplicateError);
       setIsSaving(false);
       return;
     }
 
     if (duplicateId) {
-      setAlert({
-        type: "error",
-        text: "An article with this slug already exists.",
-      });
+      showToast("error", "An article with this slug already exists.");
       setIsSaving(false);
       return;
     }
 
+    const safeHtml = sanitizeHtml(content || "");
+
+    const payload = {
+      title: title.trim(),
+      slug: normalized,
+      excerpt: excerpt.trim(),
+      content: safeHtml,
+      published: nextPublished,
+    };
+
     if (editingId) {
       const { error } = await supabaseClient
         .from("articles")
-        .update({
-          title,
-          slug: normalizedSlug,
-          excerpt,
-          content,
-          published,
-        })
+        .update(payload)
         .eq("id", editingId);
 
       if (error) {
-        setAlert({ type: "error", text: error.message });
+        showToast("error", error.message);
         setIsSaving(false);
         return;
       }
 
-      setAlert({ type: "success", text: "Article updated successfully." });
+      showToast("success", "Article updated successfully.");
     } else {
-      const { error } = await supabaseClient.from("articles").insert([
-        {
-          title,
-          slug: normalizedSlug,
-          excerpt,
-          content,
-          published,
-        },
-      ]);
+      const { error } = await supabaseClient.from("articles").insert([payload]);
 
       if (error) {
-        setAlert({ type: "error", text: error.message });
+        showToast("error", error.message);
         setIsSaving(false);
         return;
       }
 
-      setAlert({ type: "success", text: "Article created successfully." });
+      showToast(
+        "success",
+        nextPublished ? "Article published successfully." : "Draft saved successfully."
+      );
     }
 
-    resetForm();
+    resetEditor();
     await fetchArticles();
     setIsSaving(false);
   };
 
-  const handleDelete = async (id: string) => {
-    if (!user) {
-      setAlert({ type: "error", text: "Authentication required." });
-      return;
-    }
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
 
-    const confirmDelete = window.confirm(
-      "Are you sure you want to delete this article?"
-    );
-    if (!confirmDelete) return;
-
-    setAlert(null);
     setIsSaving(true);
-    setActiveActionId(id);
+    setActiveActionId(deleteTarget.id);
 
-    const { error } = await supabaseClient.from("articles").delete().eq("id", id);
+    const { error } = await supabaseClient
+      .from("articles")
+      .delete()
+      .eq("id", deleteTarget.id);
 
     if (error) {
-      setAlert({ type: "error", text: error.message });
+      showToast("error", error.message);
       setIsSaving(false);
       setActiveActionId(null);
       return;
     }
 
-    setAlert({ type: "success", text: "Article deleted successfully." });
+    setDeleteTarget(null);
+    showToast("success", "Article deleted successfully.");
     await fetchArticles();
     setIsSaving(false);
     setActiveActionId(null);
   };
 
-  const togglePublish = async (article: Article) => {
-    if (!user) {
-      setAlert({ type: "error", text: "Authentication required." });
-      return;
-    }
-
-    setAlert(null);
+  const handleTogglePublish = async (article: Article) => {
     setIsSaving(true);
     setActiveActionId(article.id);
 
@@ -264,31 +372,28 @@ export default function Admin() {
       .eq("id", article.id);
 
     if (error) {
-      setAlert({ type: "error", text: error.message });
+      showToast("error", error.message);
       setIsSaving(false);
       setActiveActionId(null);
       return;
     }
 
-    setAlert({
-      type: "success",
-      text: article.published
-        ? "Article moved to draft."
-        : "Article published successfully.",
-    });
+    showToast("success", article.published ? "Article unpublished." : "Article published.");
+
     await fetchArticles();
     setIsSaving(false);
     setActiveActionId(null);
   };
 
   const startEdit = (article: Article) => {
-    setAlert(null);
     setEditingId(article.id);
     setTitle(article.title);
     setSlug(article.slug);
-    setExcerpt(article.excerpt);
-    setContent(article.content);
+    setExcerpt(article.excerpt ?? "");
+    setContent(article.content ?? "");
     setPublished(article.published);
+    setIsSlugManuallyEdited(true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const handleLogout = async () => {
@@ -296,7 +401,7 @@ export default function Admin() {
     const { error } = await supabaseClient.auth.signOut();
 
     if (error) {
-      setAlert({ type: "error", text: error.message });
+      showToast("error", error.message);
       setIsSaving(false);
       return;
     }
@@ -305,18 +410,9 @@ export default function Admin() {
     router.refresh();
   };
 
-  const formatDate = (value: string | null) => {
-    if (!value) return "N/A";
-    return new Date(value).toLocaleDateString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "2-digit",
-    });
-  };
-
   if (isAuthLoading) {
     return (
-      <main className="max-w-6xl mx-auto px-6 py-12">
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-10">
         <p className="text-sm text-black/70">Checking authentication...</p>
       </main>
     );
@@ -327,225 +423,317 @@ export default function Admin() {
   }
 
   return (
-    <main className="max-w-6xl mx-auto px-6 py-12 space-y-8">
-      <header className="flex items-center justify-between gap-4">
-        <h1 className="text-4xl font-serif font-bold tracking-tight">
-          Admin Dashboard
-        </h1>
-        <button
-          type="button"
-          onClick={handleLogout}
-          disabled={isSaving}
-          className="border border-black px-4 py-2 text-sm font-semibold hover:bg-black hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          Logout
-        </button>
+    <>
+      <header className="sticky top-0 z-30 border-b border-black/15 bg-white/95 backdrop-blur">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between gap-4">
+          <p className="text-xs uppercase tracking-[0.18em] text-black/60">CMS Control Panel</p>
+
+          <div className="text-right">
+            <p className="text-xs uppercase tracking-[0.12em] text-black/45">Logged in as</p>
+            <p className="text-sm text-black/75">{user.email}</p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleLogout}
+            disabled={isSaving}
+            className="border border-black px-4 py-2 text-sm font-semibold hover:bg-black hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Logout
+          </button>
+        </div>
       </header>
 
-      <section className="border border-black/15 bg-white p-6 md:p-8 space-y-6">
-        <div className="flex items-center justify-between gap-4">
-          <h2 className="text-2xl font-semibold tracking-tight">
-            {editingId ? "Edit Article" : "Create Article"}
-          </h2>
-          {editingId && (
-            <span className="text-sm border border-black px-2 py-1">
-              Editing mode
-            </span>
-          )}
-        </div>
-
-        {alert && (
+      {toast && (
+        <div className="fixed top-4 right-4 z-50 transition-all duration-300">
           <div
-            className={`border p-3 text-sm ${
-              alert.type === "success"
+            className={`min-w-[280px] max-w-sm border px-4 py-3 shadow-sm text-sm ${
+              toast.type === "success"
                 ? "border-black bg-black text-white"
-                : "border-black bg-white text-black"
+                : "border-red-700 bg-white text-red-700"
             }`}
           >
-            {alert.text}
+            {toast.text}
           </div>
-        )}
-
-        <form onSubmit={handleSubmit} className="space-y-5">
-          <div className="space-y-2">
-            <label className="text-sm font-medium">Title</label>
-            <input
-              type="text"
-              placeholder="Article title"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="w-full border border-black/30 px-3 py-2 focus:border-black outline-none"
-              required
-            />
-          </div>
-
-          <div className="space-y-2">
-            <label className="text-sm font-medium">Slug</label>
-            <input
-              type="text"
-              placeholder="article-slug"
-              value={slug}
-              onChange={(e) => setSlug(normalizeSlug(e.target.value))}
-              className="w-full border border-black/30 px-3 py-2 focus:border-black outline-none"
-              required
-            />
-          </div>
-
-          <div className="space-y-2">
-            <label className="text-sm font-medium">Excerpt</label>
-            <textarea
-              placeholder="Short summary"
-              value={excerpt}
-              onChange={(e) => setExcerpt(e.target.value)}
-              className="w-full border border-black/30 px-3 py-2 focus:border-black outline-none"
-              rows={3}
-            />
-          </div>
-
-          <div className="space-y-2">
-            <label className="text-sm font-medium">Content</label>
-            <textarea
-              placeholder="Write the full article content..."
-              value={content}
-              onChange={(e) => setContent(e.target.value)}
-              className="w-full border border-black/30 px-3 py-2 focus:border-black outline-none min-h-52"
-              rows={10}
-            />
-          </div>
-
-          <label className="inline-flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={published}
-              onChange={(e) => setPublished(e.target.checked)}
-              className="h-4 w-4 border-black/40"
-            />
-            Published
-          </label>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="submit"
-              disabled={isReadOnly}
-              className="border border-black px-5 py-2 text-sm font-semibold bg-black text-white hover:bg-white hover:text-black transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {isSaving
-                ? editingId
-                  ? "Updating..."
-                  : "Creating..."
-                : editingId
-                  ? "Update Article"
-                  : "Create Article"}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCancelEdit}
-              disabled={isReadOnly || !editingId}
-              className="border border-black px-5 py-2 text-sm font-semibold hover:bg-black hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              Cancel Edit
-            </button>
-          </div>
-        </form>
-      </section>
-
-      <section className="border border-black/15 bg-white p-6 md:p-8 space-y-4">
-        <h2 className="text-2xl font-semibold tracking-tight">
-          Article Management
-        </h2>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-black/20 text-sm">
-                <th className="py-3 pr-3 font-semibold">Title</th>
-                <th className="py-3 pr-3 font-semibold">Slug</th>
-                <th className="py-3 pr-3 font-semibold">Status</th>
-                <th className="py-3 pr-3 font-semibold">Created</th>
-                <th className="py-3 font-semibold">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {isFetching ? (
-                <tr>
-                  <td className="py-6 text-sm text-black/70" colSpan={5}>
-                    Loading articles...
-                  </td>
-                </tr>
-              ) : articles.length === 0 ? (
-                <tr>
-                  <td className="py-6 text-sm text-black/70" colSpan={5}>
-                    No articles yet. Create your first article above.
-                  </td>
-                </tr>
-              ) : (
-                articles.map((article) => (
-                  <tr
-                    key={article.id}
-                    className="border-b border-black/10 text-sm hover:bg-black/[0.03] transition-colors"
-                  >
-                    <td className="py-3 pr-3 font-medium">{article.title}</td>
-                    <td className="py-3 pr-3 text-black/70">{article.slug}</td>
-                    <td className="py-3 pr-3">
-                      <span
-                        className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-medium border ${
-                          article.published
-                            ? "border-green-700 bg-green-100 text-green-800"
-                            : "border-neutral-400 bg-neutral-100 text-neutral-700"
-                        }`}
-                      >
-                        {article.published ? "Published" : "Draft"}
-                      </span>
-                    </td>
-                    <td className="py-3 pr-3 text-black/70">
-                      {formatDate(article.created_at)}
-                    </td>
-                    <td className="py-3">
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => startEdit(article)}
-                          disabled={isReadOnly}
-                          className="border border-black px-2.5 py-1 hover:bg-black hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(article.id)}
-                          disabled={isReadOnly}
-                          className="border border-black px-2.5 py-1 hover:bg-black hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          {isSaving && activeActionId === article.id
-                            ? "Working..."
-                            : "Delete"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => togglePublish(article)}
-                          disabled={isReadOnly}
-                          className="border border-black px-2.5 py-1 hover:bg-black hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          {article.published ? "Unpublish" : "Publish"}
-                        </button>
-                        <a
-                          href={`/articles/${article.slug}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="border border-black px-2.5 py-1 hover:bg-black hover:text-white transition-colors"
-                        >
-                          View
-                        </a>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
         </div>
-      </section>
-    </main>
+      )}
+
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+        <div className="grid grid-cols-1 xl:grid-cols-[1.1fr_1fr] gap-6 items-start">
+          <section className="border border-black/15 bg-white p-5 sm:p-6 space-y-5">
+            <div className="flex items-start justify-between gap-4 border-b border-black/10 pb-4">
+              <h2 className="text-3xl font-semibold tracking-tight">
+                {editingId ? `Editing: ${title || "Untitled"}` : "New Article"}
+              </h2>
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => persistArticle(false)}
+                  disabled={isSaving}
+                  className="border border-black px-4 py-2 text-sm font-semibold hover:bg-black hover:text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isSaving && !published ? "Saving..." : "Save Draft"}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => persistArticle(editingId ? published : true)}
+                  disabled={isSaving}
+                  className="border border-black bg-black text-white px-4 py-2 text-sm font-semibold hover:bg-white hover:text-black transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isSaving && editingId ? "Updating..." : editingId ? "Update" : "Publish"}
+                </button>
+
+                {editingId && (
+                  <button
+                    type="button"
+                    onClick={resetEditor}
+                    disabled={isSaving}
+                    className="border border-black px-4 py-2 text-sm font-semibold hover:bg-black hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-5">
+              <div className="space-y-1.5">
+                <label className="text-sm font-medium">Title</label>
+                <input
+                  type="text"
+                  value={title}
+                  onChange={(e) => {
+                    const nextTitle = e.target.value;
+                    setTitle(nextTitle);
+                    if (!isSlugManuallyEdited) {
+                      setSlug(normalizeSlug(nextTitle));
+                    }
+                  }}
+                  placeholder="Article title"
+                  className="w-full border border-black/30 px-4 py-3 text-lg outline-none focus:border-black"
+                  disabled={isSaving}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-sm font-medium">Excerpt</label>
+                  <span className="text-xs text-black/60">{excerptCharacterCount} chars</span>
+                </div>
+                <textarea
+                  value={excerpt}
+                  onChange={(e) => setExcerpt(e.target.value)}
+                  rows={3}
+                  placeholder="Short summary"
+                  className="w-full border border-black/30 px-3 py-2 outline-none focus:border-black resize-y"
+                  disabled={isSaving}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs uppercase tracking-wide text-black/50">Slug</label>
+                <input
+                  type="text"
+                  value={slug}
+                  onChange={(e) => {
+                    setIsSlugManuallyEdited(true);
+                    setSlug(normalizeSlug(e.target.value));
+                  }}
+                  placeholder="article-slug"
+                  className="w-full border border-black/20 px-3 py-2 text-sm text-black/70 outline-none focus:border-black/40"
+                  disabled={isSaving}
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-sm font-medium">Content</label>
+                  <span className="text-xs text-black/60">{contentWordCount} words</span>
+                </div>
+
+                <RichTextEditor
+                  value={content}
+                  onChange={setContent}
+                  onImageUpload={handleImageUpload}
+                  disabled={isSaving}
+                />
+              </div>
+            </div>
+          </section>
+
+          <section className="border border-black/15 bg-white p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col gap-3 pb-3 border-b border-black/10">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xl font-semibold">Articles</h2>
+                {isFetching && <span className="text-xs text-black/60">Loading...</span>}
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Search by title, slug, excerpt..."
+                  className="w-full sm:flex-1 border border-black/30 px-3 py-2 text-sm outline-none focus:border-black"
+                />
+
+                <select
+                  value={statusFilter}
+                  onChange={(e) =>
+                    setStatusFilter(e.target.value as "all" | "draft" | "published")
+                  }
+                  className="border border-black/30 px-3 py-2 text-sm outline-none focus:border-black bg-white"
+                >
+                  <option value="all">All status</option>
+                  <option value="draft">Draft</option>
+                  <option value="published">Published</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-black/20 text-xs uppercase tracking-wide text-black/70">
+                    <th className="py-3 pr-3">Title</th>
+                    <th className="py-3 pr-3">Status</th>
+                    <th className="py-3 pr-3">Created</th>
+                    <th className="py-3 pr-3">Updated</th>
+                    <th className="py-3">Actions</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {isFetching ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-sm text-black/60">
+                        Fetching articles...
+                      </td>
+                    </tr>
+                  ) : filteredArticles.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-10">
+                        <div className="border border-dashed border-black/25 p-6 text-center text-sm text-black/60 flex flex-col items-center gap-3">
+                          <div className="w-12 h-12 rounded-full border border-black/20 flex items-center justify-center text-lg">
+                            🗂
+                          </div>
+                          <p>No matching articles found.</p>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredArticles.map((article) => (
+                      <tr
+                        key={article.id}
+                        className="border-b border-black/10 text-sm hover:bg-black/[0.04] transition-colors"
+                      >
+                        <td className="py-3 pr-3 align-top">
+                          <a
+                            href={`/articles/${article.slug}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-medium hover:underline underline-offset-2"
+                          >
+                            {article.title}
+                          </a>
+                          <p className="text-xs text-black/60 mt-0.5">/{article.slug}</p>
+                        </td>
+                        <td className="py-3 pr-3 align-top">
+                          <span
+                            className={`inline-flex rounded-full border px-2 py-0.5 text-xs ${
+                              article.published
+                                ? "border-green-700 text-green-700"
+                                : "border-black/30 text-black/60"
+                            }`}
+                          >
+                            {article.published ? "Published" : "Draft"}
+                          </span>
+                        </td>
+                        <td className="py-3 pr-3 align-top text-black/70 text-xs">
+                          {formatDate(article.created_at)}
+                        </td>
+                        <td className="py-3 pr-3 align-top text-black/70 text-xs">
+                          {formatDate(article.updated_at)}
+                        </td>
+                        <td className="py-3 align-top">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => startEdit(article)}
+                              disabled={isSaving}
+                              className="border border-black bg-black text-white px-2.5 py-1 text-xs hover:bg-white hover:text-black transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              Edit
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(article)}
+                              disabled={isSaving}
+                              className="border border-red-700 text-red-700 px-2.5 py-1 text-xs hover:bg-red-700 hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              {isSaving && activeActionId === article.id ? "Working..." : "Delete"}
+                            </button>
+
+                            <label className="inline-flex items-center gap-1.5 text-xs border border-black/20 px-2 py-1">
+                              <span className="text-black/60">Pub</span>
+                              <PublishSwitch
+                                checked={article.published}
+                                disabled={isSaving}
+                                onToggle={() => handleTogglePublish(article)}
+                              />
+                            </label>
+
+                            <a
+                              href={`/articles/${article.slug}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-xs underline underline-offset-2 text-black/80 hover:text-black"
+                            >
+                              View
+                            </a>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
+          <div className="w-full max-w-md border border-black bg-white p-5 space-y-4">
+            <h3 className="text-lg font-semibold">Delete Article</h3>
+            <p className="text-sm text-black/75">
+              Are you sure you want to delete <span className="font-semibold">{deleteTarget.title}</span>? This action cannot be undone.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={isSaving}
+                className="border border-black px-3 py-2 text-sm hover:bg-black hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleDelete}
+                disabled={isSaving}
+                className="border border-red-700 text-red-700 px-3 py-2 text-sm hover:bg-red-700 hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {isSaving ? "Deleting..." : "Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
